@@ -14,6 +14,8 @@ def db():
 
 with db() as c:
     c.executescript('''CREATE TABLE IF NOT EXISTS rooms (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, topic TEXT NOT NULL, created INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS messages_room ON messages(room,id);''')
+    if 'is_public' not in [r[1] for r in c.execute('PRAGMA table_info(rooms)')]:
+        c.execute('ALTER TABLE rooms ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0')
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -33,18 +35,22 @@ class Handler(BaseHTTPRequestHandler):
         return v
     def room(self, rid):
         token = self.headers.get('Authorization', '').removeprefix('Bearer ')
-        with db() as c: row = c.execute('SELECT token_hash,topic FROM rooms WHERE id=?', (rid,)).fetchone()
-        if not row or not hmac.compare_digest(row[0], hashlib.sha256(token.encode()).hexdigest()): return None
-        return row[1]
+        with db() as c: row = c.execute('SELECT token_hash,topic,is_public FROM rooms WHERE id=?', (rid,)).fetchone()
+        if not row or (not row[2] and not hmac.compare_digest(row[0], hashlib.sha256(token.encode()).hexdigest())): return None
+        return {'topic': row[1], 'is_public': bool(row[2])}
     def do_GET(self):
         path = urlparse(self.path).path
         if path == '/healthz': return self.out(200, {'ok': True})
+        if path == '/api/rooms':
+            with db() as c:
+                rows = c.execute('SELECT r.id,r.topic,r.created,count(m.id) FROM rooms r LEFT JOIN messages m ON m.room=r.id WHERE r.is_public=1 GROUP BY r.id ORDER BY r.created DESC,r.rowid DESC LIMIT 100').fetchall()
+            return self.out(200, {'rooms':[{'id':r[0],'topic':r[1],'created':r[2],'message_count':r[3]} for r in rows]})
         m = re.fullmatch(r'/api/rooms/([A-Za-z0-9_-]{20,30})', path)
         if m:
-            topic = self.room(m[1])
-            if topic is None: return self.out(404, {'error':'Комната не найдена или ссылка недействительна'})
+            room = self.room(m[1])
+            if room is None: return self.out(404, {'error':'Комната не найдена или ссылка недействительна'})
             with db() as c: rows = c.execute('SELECT id,author,body,created FROM messages WHERE room=? ORDER BY id DESC LIMIT 200', (m[1],)).fetchall()
-            return self.out(200, {'topic':topic,'messages':[{'id':r[0],'author':r[1],'body':r[2],'created':r[3]} for r in reversed(rows)]})
+            return self.out(200, {**room,'messages':[{'id':r[0],'author':r[1],'body':r[2],'created':r[3]} for r in reversed(rows)]})
         files = {'/':('index.html','text/html; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8'),'/favicon.svg':('favicon.svg','image/svg+xml')}
         if path not in files: return self.out(404, {'error':'Страница не найдена'})
         f, kind = files[path]; return self.out(200, (ROOT/'public'/f).read_bytes(), kind)
@@ -55,9 +61,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/rooms':
             topic = d.get('topic','')
             if not isinstance(topic,str) or not 1 <= len(topic.strip()) <= 120: return self.out(400, {'error':'Укажите тему до 120 символов'})
+            is_public = d.get('is_public', True)
+            if not isinstance(is_public, bool): return self.out(400, {'error':'Некорректная видимость комнаты'})
             rid, token = secrets.token_urlsafe(16), secrets.token_urlsafe(32)
-            with db() as c: c.execute('INSERT INTO rooms VALUES (?,?,?,?)', (rid,hashlib.sha256(token.encode()).hexdigest(),topic.strip(),int(time.time())))
-            return self.out(201, {'id':rid,'token':token})
+            with db() as c: c.execute('INSERT INTO rooms (id,token_hash,topic,created,is_public) VALUES (?,?,?,?,?)', (rid,hashlib.sha256(token.encode()).hexdigest(),topic.strip(),int(time.time()),int(is_public)))
+            return self.out(201, {'id':rid,'token':token if not is_public else None,'is_public':is_public})
         m = re.fullmatch(r'/api/rooms/([A-Za-z0-9_-]{20,30})/messages', path)
         if not m or self.room(m[1]) is None: return self.out(404, {'error':'Комната не найдена или ссылка недействительна'})
         author, body = d.get('author',''),d.get('body','')
